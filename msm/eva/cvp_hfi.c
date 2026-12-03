@@ -1070,6 +1070,13 @@ static void __enter_video_ctl_noc_lpi(struct iris_hfi_device *device,
 		"%s - %d, CVP_VIDEO_CTL Noc is in LPI: lpi_status %x (count %d)\n",
 		__func__, caller, lpi_status, count);
 }
+#else
+static inline void __enter_cpu_noc_lpi(struct iris_hfi_device *device,
+				       enum enter_noc_lpi_caller caller) {}
+static inline void __enter_core_noc_lpi(struct iris_hfi_device *device,
+					enum enter_noc_lpi_caller caller) {}
+static inline void __enter_video_ctl_noc_lpi(struct iris_hfi_device *device,
+					     enum enter_noc_lpi_caller caller) {}
 #endif
 
 static int __unvote_buses(struct iris_hfi_device *device)
