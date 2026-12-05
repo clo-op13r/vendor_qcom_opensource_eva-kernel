@@ -248,7 +248,11 @@ static struct msm_cvp_common_data sm8650_common_data[] = {
 	},
 	{
 		.key = "qcom,dsp-enabled",
+#ifdef CVP_DSP_ENABLED
 		.value = 1,
+#else
+		.value = 0,
+#endif
 	}
 };
 

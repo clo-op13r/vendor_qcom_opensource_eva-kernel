@@ -395,8 +395,10 @@ static int msm_probe_cvp_device(struct platform_device *pdev)
 
 	if (core->resources.dsp_enabled) {
 		rc = cvp_dsp_device_init();
-		if (rc)
-			dprintk(CVP_WARN, "Failed to initialize DSP driver\n");
+		if (rc) {
+			dprintk(CVP_WARN, "Failed to initialize DSP driver: %d\n", rc);
+			rc = 0;
+		}
 	} else {
 		dprintk(CVP_DSP, "DSP interface not enabled\n");
 	}
