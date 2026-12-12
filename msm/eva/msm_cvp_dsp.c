@@ -7,6 +7,7 @@
 #include <linux/rpmsg.h>
 #include <linux/of_platform.h>
 #include <linux/of_fdt.h>
+#include <linux/sched/task.h>
 #include <linux/version.h>
 #if (KERNEL_VERSION(6, 3, 0) <= LINUX_VERSION_CODE)
 #include <linux/firmware/qcom/qcom_scm.h>
@@ -20,6 +21,7 @@
 #include "cvp_dump.h"
 
 static atomic_t nr_maps;
+static bool cvp_dsp_active;
 struct cvp_dsp_apps gfa_cv;
 
 static int cvp_reinit_dsp(void);
@@ -537,6 +539,8 @@ int cvp_dsp_suspend(bool force)
 	struct cvp_dsp_rsp_msg rsp;
 	bool retried = false;
 
+	if (!smp_load_acquire(&cvp_dsp_active))
+		return 0;
 
 	/* If not forced to suspend, check if DSP requested PC earlier */
 	if (force == false)
@@ -600,6 +604,9 @@ int cvp_dsp_resume(void)
 	int rc = 0;
 	struct cvp_dsp_cmd_msg cmd;
 	struct cvp_dsp_apps *me = &gfa_cv;
+
+	if (!smp_load_acquire(&cvp_dsp_active))
+		return 0;
 
 	cmd.type = CPU2DSP_RESUME;
 
@@ -665,6 +672,9 @@ int cvp_dsp_shutdown(void)
 	int rc = 0;
 	struct cvp_dsp_cmd_msg cmd;
 	struct cvp_dsp_rsp_msg rsp;
+
+	if (!smp_load_acquire(&cvp_dsp_active))
+		return 0;
 
 	cmd.type = CPU2DSP_SHUTDOWN;
 
@@ -1055,6 +1065,9 @@ int cvp_dsp_fastrpc_unmap(uint32_t handle, struct cvp_internal_buf *buf)
 	struct fastrpc_device *frpc_device = NULL;
 	int rc = 0;
 
+	if (!smp_load_acquire(&cvp_dsp_active))
+		return -ENODEV;
+
 	frpc_node = cvp_get_fastrpc_node_with_handle(handle);
 	if (!frpc_node) {
 		dprintk(CVP_ERR, "%s no frpc node for dsp handle %d\n",
@@ -1077,6 +1090,9 @@ int cvp_dsp_del_sess(uint32_t handle, struct msm_cvp_inst *inst)
 	struct list_head *ptr = NULL, *next = NULL;
 	struct msm_cvp_inst *sess;
 	bool found = false;
+
+	if (!smp_load_acquire(&cvp_dsp_active))
+		return -ENODEV;
 
 	frpc_node = cvp_get_fastrpc_node_with_handle(handle);
 	if (!frpc_node) {
@@ -1241,6 +1257,9 @@ void cvp_dsp_send_debug_mask(void)
 	struct cvp_dsp_rsp_msg rsp;
 	int rc;
 
+	if (!smp_load_acquire(&cvp_dsp_active))
+		return;
+
 	cmd.type = CPU2DSP_SET_DEBUG_LEVEL;
 	cmd.eva_dsp_debug_mask = me->debug_mask;
 
@@ -1264,6 +1283,9 @@ void cvp_dsp_send_hfi_queue(void)
 	uint64_t addr;
 	uint32_t size;
 	int rc;
+
+	if (!smp_load_acquire(&cvp_dsp_active))
+		return;
 
 	core = cvp_driver->cvp_core;
 	if (core && core->dev_ops)
@@ -2112,7 +2134,7 @@ wait_dsp:
 	rc = wait_for_completion_interruptible(
 			&me->completions[CPU2DSP_MAX_CMD]);
 
-	if (me->state == DSP_INVALID)
+	if (kthread_should_stop() || READ_ONCE(me->state) == DSP_INVALID)
 		goto exit;
 
 	if (me->state == DSP_UNINIT)
@@ -2256,9 +2278,6 @@ int cvp_dsp_device_init(void)
 	int i;
 	char name[CVP_FASTRPC_DRIVER_NAME_SIZE] = "qcom,fastcv0\0";
 
-	add_va_node_to_list(CVP_DBG_DUMP, &gfa_cv, sizeof(struct cvp_dsp_apps),
-        "cvp_dsp_apps-gfa_cv", false);
-
 	mutex_init(&me->tx_lock);
 	mutex_init(&me->rx_lock);
 	me->state = DSP_INVALID;
@@ -2293,16 +2312,26 @@ int cvp_dsp_device_init(void)
 		me->state = DSP_UNINIT;
 	mutex_unlock(&me->tx_lock);
 
-	me->dsp_thread = kthread_run(cvp_dsp_thread, me, tname);
-	if (!me->dsp_thread) {
-		dprintk(CVP_ERR, "%s create %s fail", __func__, tname);
-		rc = -ECHILD;
-		me->state = DSP_INVALID;
+	me->dsp_thread = kthread_create(cvp_dsp_thread, me, "%s", tname);
+	if (IS_ERR(me->dsp_thread)) {
+		rc = PTR_ERR(me->dsp_thread);
+		dprintk(CVP_ERR, "%s create %s failed: %d\n", __func__, tname, rc);
+		me->dsp_thread = NULL;
+		cvp_unregister_rpmsg_driver(&cvp_dsp_rpmsg_client);
 		goto register_bail;
 	}
+	get_task_struct(me->dsp_thread);
+	add_va_node_to_list(CVP_DBG_DUMP, &gfa_cv, sizeof(struct cvp_dsp_apps),
+		"cvp_dsp_apps-gfa_cv", false);
+	smp_store_release(&cvp_dsp_active, true);
+	wake_up_process(me->dsp_thread);
 	return 0;
 
 register_bail:
+	DEINIT_MSM_CVP_LIST(&me->fastrpc_driver_list);
+	mutex_destroy(&me->driver_name_lock);
+	mutex_destroy(&me->rx_lock);
+	mutex_destroy(&me->tx_lock);
 	return rc;
 }
 
@@ -2311,17 +2340,24 @@ void cvp_dsp_device_exit(void)
 	struct cvp_dsp_apps *me = &gfa_cv;
 	int i;
 
-	mutex_lock(&me->tx_lock);
-	me->state = DSP_INVALID;
-	mutex_unlock(&me->tx_lock);
+	if (!smp_load_acquire(&cvp_dsp_active))
+		return;
+	smp_store_release(&cvp_dsp_active, false);
 
-	DEINIT_MSM_CVP_LIST(&me->fastrpc_driver_list);
+	mutex_lock(&me->tx_lock);
+	WRITE_ONCE(me->state, DSP_INVALID);
+	mutex_unlock(&me->tx_lock);
 
 	for (i = 0; i <= CPU2DSP_MAX_CMD; i++)
 		complete_all(&me->completions[i]);
 
+	kthread_stop(me->dsp_thread);
+	put_task_struct(me->dsp_thread);
+	me->dsp_thread = NULL;
+	cvp_unregister_rpmsg_driver(&cvp_dsp_rpmsg_client);
+	DEINIT_MSM_CVP_LIST(&me->fastrpc_driver_list);
+
 	mutex_destroy(&me->tx_lock);
 	mutex_destroy(&me->rx_lock);
 	mutex_destroy(&me->driver_name_lock);
-	cvp_unregister_rpmsg_driver(&cvp_dsp_rpmsg_client);
 }
